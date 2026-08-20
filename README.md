@@ -15,6 +15,123 @@
 - 支持持续会话中的解码缓存和线程池复用；
 - 可使用业务标注数据训练概率模型。
 
+## SSCD 分支
+
+`main` 保留轻量的 pHash+dHash 候选召回方案，适合 CPU 部署、普通压缩/
+缩放查重以及对内存占用敏感的场景。
+
+项目同时提供基于 Meta SSCD（Self-Supervised Descriptor for Image Copy
+Detection）的独立实现：
+
+- [`sscd` 分支](https://github.com/ChaceQC/image_consistency_tool/tree/sscd)：
+  稳定的 SSCD 功能分支；
+- [`dev` 分支](https://github.com/ChaceQC/image_consistency_tool/tree/dev)：
+  当前已变基到 `sscd`，用于后续开发验证。
+
+SSCD 分支使用官方推荐的 `sscd_disc_mixup` TorchScript 模型：
+
+- ResNet-50 主干；
+- 每张图片生成 512 维 L2 归一化描述符；
+- 输入直接缩放为 `320×320` 并使用 ImageNet mean/std 归一化；
+- 使用余弦相似度扫描历史描述符；
+- 默认参考阈值为 `0.75`；
+- 保留规范化像素 SHA-256 完全一致快速路径；
+- 支持批量推理和从数据库恢复预计算描述符；
+- 可选叠加本项目现有的 SSIM、DeltaE、像素和低频结构确认。
+
+官方 SSCD 项目：
+
+[facebookresearch/sscd-copy-detection](https://github.com/facebookresearch/sscd-copy-detection)
+
+### 安装 SSCD 分支
+
+克隆指定分支：
+
+```powershell
+git clone --branch sscd `
+  https://github.com/ChaceQC/image_consistency_tool.git
+cd image_consistency_tool
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install --upgrade pip
+.\.venv\Scripts\python.exe -m pip install -e ".[sscd]"
+```
+
+也可以从 GitHub 分支直接安装：
+
+```powershell
+py -3.12 -m pip install `
+  "image-consistency[sscd] @ git+https://github.com/ChaceQC/image_consistency_tool.git@sscd"
+```
+
+如果需要特定 CUDA 版本，应先按照 PyTorch 官方说明安装对应的 `torch`，
+再安装本项目。
+
+### SSCD 使用示例
+
+```python
+from image_consistency import PhotoQueueIndex, SSCDEncoder
+
+
+with SSCDEncoder(
+    device="cpu",       # NVIDIA GPU 可使用 "cuda"
+    batch_size=16,
+) as encoder:
+    with PhotoQueueIndex(
+        sscd_encoder=encoder,
+        sscd_similarity_threshold=0.75,
+        verify_with_metrics=False,
+    ) as queue:
+        queue.add_many(
+            existing_photo_paths,
+            batch_size=16,
+        )
+
+        result = queue.check_and_add(
+            "incoming/new-photo.jpg",
+        )
+
+        if result.matched:
+            print(result.matched_entry.source_path)
+            print(result.sscd_similarity)
+        else:
+            print("未命中，已加入队列")
+```
+
+第一次执行 SSCD 推理时会下载约 98.8 MB 的官方 TorchScript 模型，并使用
+固定 SHA-256 校验。模型不会保存在本 Git 仓库中。
+
+### main 与 SSCD 对比
+
+| 项目 | `main`：pHash+dHash | `sscd`：SSCD |
+|---|---|---|
+| 核心依赖 | NumPy、Pillow、scikit-image | 额外需要 PyTorch 和约 98.8 MB 模型 |
+| 历史特征大小 | 64 字节/张 | 2,048 字节/张（512×float32） |
+| JPEG/WebP 重压缩 | 较好 | 更好 |
+| 不同分辨率 | 较好 | 更好 |
+| 裁剪 | 较弱 | 明显更强 |
+| 水印、文字、红框和遮挡 | 一般 | 更强 |
+| CPU 推理成本 | 很低 | 较高 |
+| GPU 批处理 | 通常没有必要 | 推荐用于批量初始化 |
+| 百万级索引 | 轻量 Hamming 扫描 | 建议接入 FAISS 等向量索引 |
+
+在 AMD Ryzen 7 6800H、PyTorch CPU 环境的本地实测中：
+
+- `main` 的实际增长队列单张中位耗时约 `110.9 ms`；
+- SSCD 模型加载后的单张处理约 `105～301 ms`；
+- 新进程首次加载模型并完成首次推理约 `2.88 s`；
+- 原图与 JPEG Q50 版本的 SSCD 相似度为 `0.9882`；
+- 两张不同真实照片的 SSCD 相似度约为 `0.0038`。
+
+这些数字不包含首次模型网络下载，且会随图片大小、CPU/GPU、批大小和存储
+速度变化。
+
+选择建议：
+
+- 只处理完全相同、重压缩和普通缩放：优先使用 `main`；
+- 需要识别裁剪、水印、遮挡、标记和二次加工：优先使用 `sscd`；
+- 需要降低 SSCD 误报：在 `sscd` 分支设置
+  `verify_with_metrics=True`，再用 `balanced` 或 `strict` 规则确认。
+
 ## 1. 环境与安装
 
 要求：
