@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any
 from .compare import compare_images
 from .queue_index import PhotoQueueIndex, QueueCheckResult, QueueEntry
 from .session import ComparisonSession
+from .sscd import DescriptorEncoder, SSCDEncoder
 from .types import CanonicalizationConfig, ComparisonResult, FeatureConfig
 
 if TYPE_CHECKING:
@@ -19,17 +20,19 @@ __all__ = [
     "CanonicalizationConfig",
     "ComparisonSession",
     "ComparisonResult",
+    "DescriptorEncoder",
     "FeatureConfig",
     "PhotoQueueIndex",
     "ProbabilityModel",
     "QueueCheckResult",
     "QueueEntry",
+    "SSCDEncoder",
     "compare_images",
     "load_probability_model",
     "train_probability_model",
 ]
 
-__version__ = "1.3.0"
+__version__ = "1.4.0.dev0"
 
 _LAZY_PROBABILITY_EXPORTS = {
     "ProbabilityModel",

@@ -1,21 +1,25 @@
 # image_consistency_tool
 
-`image_consistency_tool` 是一个只通过 Python `import` 使用的图片一致性与
-增量照片查重库。项目不提供命令行入口。
+`image_consistency_tool` 是一个只通过 Python `import` 使用的增量照片查重
+库。当前版本使用 Meta SSCD（Self-Supervised Descriptor for Image Copy
+Detection）作为历史队列的候选检索与默认判定算法。
 
-主要能力：
+项目不提供命令行入口。
 
-- 新照片与持续增长的历史照片队列查重；
-- 规范化像素 SHA-256 精确查重；
-- 256 位 pHash 与 256 位 dHash 组合指纹候选召回；
-- NumPy 向量化 Hamming 距离扫描；
-- 对候选执行 SSIM、CIEDE2000、边缘、像素误差和低频结构确认；
+## 主要能力
+
+- 使用官方推荐的 `sscd_disc_mixup` TorchScript 模型；
+- 每张图片生成 512 维 L2 归一化 SSCD 描述符；
+- 通过 NumPy 向量化余弦相似度扫描历史队列；
+- 规范化像素 SHA-256 完全一致时跳过 SSCD 推理；
+- 支持 JPEG/WebP 重压缩、缩放、裁剪、水印、标记和局部遮挡等复制变化；
+- 可选使用 SSIM、CIEDE2000、像素误差和低频结构做二次确认；
 - 支持 PNG、JPEG、BMP、WebP、TIFF、GIF 等 Pillow 可解码格式；
 - 修正 EXIF Orientation、处理 ICC 色彩配置和透明背景；
-- 支持持续会话中的解码缓存和线程池复用；
-- 可使用业务标注数据训练概率模型。
+- 支持 CPU、CUDA、批量生成描述符和模型本地缓存；
+- 保留单次图片比较、持续比较会话和业务概率模型 API。
 
-## 1. 环境与安装
+## 1. 安装
 
 要求：
 
@@ -23,8 +27,9 @@
 - NumPy
 - Pillow
 - scikit-image
+- SSCD 推理需要 PyTorch
 
-在项目根目录安装核心库：
+安装核心比较库：
 
 ```powershell
 py -3.12 -m venv .venv
@@ -32,7 +37,13 @@ py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -e .
 ```
 
-需要训练概率模型时安装可选依赖：
+安装 SSCD 推理依赖：
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -e ".[sscd]"
+```
+
+需要训练概率模型时：
 
 ```powershell
 .\.venv\Scripts\python.exe -m pip install -e ".[train]"
@@ -44,23 +55,25 @@ py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -e ".[dev]"
 ```
 
-## 2. 推荐用法：增量照片队列查重
+如果需要指定 CUDA 版本，请先按照 PyTorch 官方安装方式安装相应的
+`torch`，然后安装本项目核心包。
 
-适用流程：
+## 2. 最常用场景：新照片检查后入队
+
+工作流程：
 
 1. 新来一张照片；
-2. 与现有照片队列检查是否重复或相似；
-3. 命中时返回已有照片；
-4. 未命中时自动加入队列；
-5. 下一张照片继续与更新后的队列检查。
+2. 先检查规范化像素 SHA-256；
+3. 未完全一致时计算一次 SSCD 描述符；
+4. 与历史描述符做向量化余弦相似度搜索；
+5. 命中时返回最相似的已有照片；
+6. 未命中时把新照片和描述符加入队列。
 
 ```python
 from image_consistency import PhotoQueueIndex
 
 
-with PhotoQueueIndex(
-    threshold_profile="photographic",
-) as queue:
+with PhotoQueueIndex() as queue:
     incoming_paths = [
         "incoming/photo-001.jpg",
         "incoming/photo-002.jpg",
@@ -72,25 +85,139 @@ with PhotoQueueIndex(
 
         if result.matched:
             print(
-                "发现相似照片：",
+                "发现复制或相似照片：",
                 result.matched_entry.source_path,
+            )
+            print(
+                "SSCD 余弦相似度：",
+                result.sscd_similarity,
             )
         else:
             print(
-                "未发现相似照片，已入队：",
+                "未发现重复，已加入队列：",
                 result.entry.source_path,
             )
 ```
 
-必须在程序运行期间复用同一个 `PhotoQueueIndex` 实例。每次新建实例都会
-得到一个空队列。
+必须在程序运行期间复用同一个 `PhotoQueueIndex` 实例。每次重新创建都会
+得到一个空索引。
 
-### 2.1 初始化已有照片
+## 3. SSCD 模型
 
-如果照片记录保存在数据库或目录中，程序启动后可先重建内存索引：
+默认模型：
+
+```text
+sscd_disc_mixup.torchscript.pt
+```
+
+模型信息：
+
+- 主干：ResNet-50
+- 描述符：512 维
+- 描述符已做 L2 归一化
+- 默认输入：直接缩放到 `320×320`
+- 颜色归一化：ImageNet mean/std
+- 默认相似度阈值：`0.75`
+- 模型 SHA-256：
+  `9f26bd4c848cc19b73d2ae92eea6e04886f61a7b764ceb7a13aeee62e6a6db56`
+
+官方项目：
+
+```text
+https://github.com/facebookresearch/sscd-copy-detection
+```
+
+官方模型：
+
+```text
+https://dl.fbaipublicfiles.com/sscd-copy-detection/sscd_disc_mixup.torchscript.pt
+```
+
+第一次需要 SSCD 推理时，默认模型会被下载并校验 SHA-256。Windows 默认
+缓存位置：
+
+```text
+%LOCALAPPDATA%\image_consistency\models\
+```
+
+可以通过环境变量覆盖缓存根目录：
+
+```powershell
+$env:IMAGE_CONSISTENCY_CACHE_DIR = "D:\model-cache"
+```
+
+## 4. 自定义 `SSCDEncoder`
 
 ```python
-from image_consistency import PhotoQueueIndex
+from image_consistency import PhotoQueueIndex, SSCDEncoder
+
+
+encoder = SSCDEncoder(
+    model_path="models/sscd_disc_mixup.torchscript.pt",
+    device="cuda",
+    input_size=320,
+    batch_size=32,
+    auto_download=False,
+)
+
+with encoder:
+    with PhotoQueueIndex(
+        sscd_encoder=encoder,
+        sscd_similarity_threshold=0.75,
+    ) as queue:
+        result = queue.check_and_add(
+            "incoming/photo.jpg",
+        )
+```
+
+### 4.1 `SSCDEncoder` 参数
+
+```python
+SSCDEncoder(
+    *,
+    model_path=None,
+    cache_dir=None,
+    model_url=DEFAULT_MODEL_URL,
+    model_sha256=None,
+    device=None,
+    input_size=320,
+    batch_size=16,
+    auto_download=True,
+)
+```
+
+| 参数 | 默认值 | 说明 |
+|---|---:|---|
+| `model_path` | `None` | 本地 TorchScript 模型；传入时不会自动下载 |
+| `cache_dir` | 系统缓存目录 | 默认模型的缓存目录 |
+| `model_url` | 官方模型地址 | 自动下载来源 |
+| `model_sha256` | 官方哈希 | 自定义模型可传入自己的 SHA-256 |
+| `device` | 自动选择 | CUDA 可用时用 `cuda`，否则用 `cpu` |
+| `input_size` | `320` | 模型输入正方形边长 |
+| `batch_size` | `16` | `encode_many()` 默认批大小 |
+| `auto_download` | `True` | 默认模型缺失时是否自动下载 |
+
+常用方法：
+
+```python
+descriptor = encoder.encode(pil_image)
+descriptors = encoder.encode_many(
+    pil_images,
+    batch_size=32,
+)
+print(encoder.model_info())
+encoder.close()
+```
+
+`encode()` 返回形状为 `(512,)` 的 `numpy.float32` 数组；
+`encode_many()` 返回 `(N, 512)` 数组。返回值都会再次做 L2 归一化。
+
+## 5. 初始化已有照片队列
+
+启动时从数据库或目录加载已有图片：
+
+```python
+from image_consistency import PhotoQueueIndex, SSCDEncoder
 
 
 existing_paths = [
@@ -99,53 +226,64 @@ existing_paths = [
     "photos/003.png",
 ]
 
-queue = PhotoQueueIndex()
-queue.add_many(existing_paths)
+with SSCDEncoder(
+    device="cuda",
+    batch_size=64,
+) as encoder:
+    with PhotoQueueIndex(
+        sscd_encoder=encoder,
+    ) as queue:
+        queue.add_many(
+            existing_paths,
+            batch_size=64,
+        )
 
-result = queue.check_and_add("incoming/new-photo.jpg")
-print(result.to_dict())
-
-queue.close()
+        result = queue.check_and_add(
+            "incoming/new-photo.jpg",
+        )
 ```
 
-`PhotoQueueIndex` 是内存索引，不会自动持久化数据库。进程重启后应从业务
-数据库、文件清单或对象存储元数据重新调用 `add()` / `add_many()`。
+`add_many()` 会批量执行模型推理，GPU 场景下比逐张 `add()` 更合适。
 
-### 2.2 使用业务 ID
+`PhotoQueueIndex` 当前是内存索引。建议把路径、业务 ID、规范化哈希和
+SSCD 描述符写入业务数据库。进程重启后可以跳过模型推理，直接恢复：
 
 ```python
-from image_consistency import PhotoQueueIndex
+import numpy as np
 
 
-with PhotoQueueIndex() as queue:
-    queue.add(
-        "photos/original.jpg",
-        item_id="photo-record-1001",
-    )
+descriptor = np.asarray(
+    database_record["sscd_descriptor"],
+    dtype=np.float32,
+)
 
-    result = queue.check_and_add(
-        "incoming/candidate.jpg",
-        item_id="photo-record-1002",
-    )
-
-    if result.matched:
-        print(result.matched_entry.item_id)
+queue.add_precomputed(
+    database_record["source_path"],
+    descriptor,
+    item_id=database_record["photo_id"],
+)
 ```
 
-`item_id` 在单个队列中必须唯一。未传入时使用图片绝对路径。
-
-### 2.3 只查询，不自动入队
+保存新入队照片的描述符：
 
 ```python
-result = queue.search("incoming/candidate.jpg")
+result = queue.check_and_add(
+    "incoming/photo.jpg",
+    item_id="photo-1001",
+)
 
-if result.matched:
-    print("命中：", result.matched_entry.source_path)
-else:
-    print("未命中，队列没有变化")
+if result.added:
+    descriptor = queue.descriptor_for(
+        result.entry.item_id,
+    )
+    save_to_database(
+        photo_id=result.entry.item_id,
+        source_path=result.entry.source_path,
+        descriptor=descriptor.tolist(),
+    )
 ```
 
-### 2.4 `PhotoQueueIndex` 参数
+## 6. `PhotoQueueIndex` 参数
 
 ```python
 PhotoQueueIndex(
@@ -153,8 +291,10 @@ PhotoQueueIndex(
     canonicalization=None,
     feature_config=None,
     threshold_profile="photographic",
-    perceptual_hash_distance=24,
-    difference_hash_distance=32,
+    sscd_encoder=None,
+    sscd_similarity_threshold=0.75,
+    verify_with_metrics=False,
+    max_candidates=32,
     session=None,
     initial_capacity=64,
 )
@@ -162,57 +302,180 @@ PhotoQueueIndex(
 
 | 参数 | 默认值 | 说明 |
 |---|---:|---|
-| `canonicalization` | `None` | 图片解码、颜色、透明背景和动画处理配置 |
-| `feature_config` | 自动配置 | 默认使用 `resize-second-to-first`，允许不同分辨率的同一照片进入完整确认 |
-| `threshold_profile` | `"photographic"` | 候选图片的最终判定配置 |
-| `perceptual_hash_distance` | `24` | 256 位 pHash 候选距离上限，范围 `0..256` |
-| `difference_hash_distance` | `32` | 256 位 dHash 候选距离上限，范围 `0..256` |
-| `session` | `None` | 复用外部 `ComparisonSession`；传入后不要再传前两项配置 |
-| `initial_capacity` | `64` | 指纹数组初始容量，不足时自动扩容 |
+| `canonicalization` | `None` | 图片解码、方向、ICC 和透明背景配置 |
+| `feature_config` | 自动配置 | 默认允许不同分辨率图片做二次确认 |
+| `threshold_profile` | `"photographic"` | `verify_with_metrics=True` 时使用的指标配置 |
+| `sscd_encoder` | 自动创建 | 可传入复用的 `SSCDEncoder` 或兼容编码器 |
+| `sscd_similarity_threshold` | `0.75` | SSCD 余弦相似度下限，范围 `-1..1` |
+| `verify_with_metrics` | `False` | 是否要求 SSCD 和传统指标同时通过 |
+| `max_candidates` | `32` | 最多保留多少个高相似候选 |
+| `session` | `None` | 可复用外部 `ComparisonSession` |
+| `initial_capacity` | `64` | 描述符矩阵初始容量，不足时自动扩容 |
 
-pHash/dHash 阈值只负责候选召回，不直接决定最终是否相似：
+### 6.1 阈值语义
 
-- 阈值越小：候选更少、速度更快，但过小可能漏掉强压缩或明显缩放版本；
-- 阈值越大：召回更宽松，但需要更多完整确认；
-- 最终结果仍由 `threshold_profile` 或概率模型决定。
+SSCD 描述符已归一化，因此历史扫描使用：
 
-### 2.5 `PhotoQueueIndex` 方法
+```python
+similarity = history_descriptors @ incoming_descriptor
+```
 
-| 方法或属性 | 作用 |
-|---|---|
-| `check_and_add(path, item_id=None)` | 查询；无匹配时加入队列 |
-| `search(path)` | 只查询，不修改队列 |
-| `add(path, item_id=None)` | 不查重，直接加入 |
-| `add_many(paths)` | 批量直接加入 |
-| `entries` | 返回当前 `QueueEntry` 只读元组 |
-| `len(queue)` | 当前队列数量 |
-| `close()` | 关闭内部会话和工作线程 |
+相似度越接近 `1.0`，图片越可能是同一来源的复制版本。
 
-### 2.6 `QueueCheckResult` 字段
+官方文档给出的 `0.75` 是 DISC 数据集上的参考值，不代表所有业务数据都
+适用。生产使用时应使用自己的正负样本校准：
+
+- 阈值降低：裁剪、水印、遮挡等变化的召回率更高，误报可能增加；
+- 阈值提高：误报更少，但可能漏掉变化较大的复制图片。
+
+### 6.2 是否启用传统指标确认
+
+默认：
+
+```python
+PhotoQueueIndex(
+    verify_with_metrics=False,
+)
+```
+
+SSCD 达到阈值就判为匹配，适合：
+
+- 裁剪；
+- 水印；
+- 红框、红勾或文字标记；
+- 局部遮挡；
+- 大幅重压缩；
+- 同一底图的二次加工。
+
+如果必须降低误报，可启用：
+
+```python
+PhotoQueueIndex(
+    verify_with_metrics=True,
+    threshold_profile="balanced",
+)
+```
+
+此时必须满足：
+
+```text
+SSCD 相似度达到阈值
+并且
+SSIM / DeltaE / 像素 / 低频结构规则通过
+```
+
+传统指标对裁剪和明显覆盖更严格，因此启用后可能降低 SSCD 对复杂复制变化
+的召回能力。
+
+## 7. 队列方法
+
+### 检查，无匹配时入队
+
+```python
+result = queue.check_and_add(
+    "incoming/photo.jpg",
+    item_id="photo-record-1001",
+)
+```
+
+### 只查询，不修改队列
+
+```python
+result = queue.search("incoming/photo.jpg")
+```
+
+### 不查重，直接加入
+
+```python
+entry = queue.add(
+    "photos/existing.jpg",
+    item_id="photo-record-0001",
+)
+```
+
+### 批量加入
+
+```python
+entries = queue.add_many(
+    existing_paths,
+    batch_size=32,
+)
+```
+
+`add_many()` 按批次读取和推理，不会先把全部历史图片同时解码到内存。
+
+### 使用已保存的描述符恢复
+
+```python
+entry = queue.add_precomputed(
+    "photos/existing.jpg",
+    saved_descriptor,
+    item_id="photo-record-0001",
+)
+```
+
+### 获取某条记录的描述符
+
+```python
+descriptor = queue.descriptor_for(
+    "photo-record-0001",
+)
+```
+
+返回的是描述符副本，修改它不会影响索引。
+
+### 其他
+
+```python
+print(len(queue))
+print(queue.entries)
+queue.close()
+```
+
+## 8. `QueueCheckResult`
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
-| `matched` | `bool` | 是否找到重复或相似照片 |
-| `added` | `bool` | 本次是否已将新照片加入队列 |
-| `incoming_path` | `str` | 新照片绝对路径 |
-| `entry` | `QueueEntry \| None` | 新增成功后的队列记录 |
+| `matched` | `bool` | 是否找到复制或相似图片 |
+| `added` | `bool` | 本次是否已将新图片加入队列 |
+| `incoming_path` | `str` | 新图片绝对路径 |
+| `entry` | `QueueEntry \| None` | 新增后的队列记录 |
 | `matched_entry` | `QueueEntry \| None` | 命中的已有记录 |
-| `comparison` | `ComparisonResult \| None` | 候选完整确认结果；哈希直接命中时为空 |
+| `comparison` | `ComparisonResult \| None` | 传统指标确认结果 |
 | `exact_hash_match` | `bool` | 是否通过规范化像素 SHA-256 直接命中 |
-| `fingerprint_candidates` | `int` | 指纹扫描召回的候选数量 |
-| `confirmed_comparisons` | `int` | 实际执行的完整比较次数 |
+| `sscd_candidates` | `int` | 达到 SSCD 阈值的候选数量 |
+| `sscd_similarity` | `float \| None` | 命中或最高候选的余弦相似度 |
+| `confirmed_comparisons` | `int` | 实际执行的传统完整比较次数 |
 | `queue_size` | `int` | 操作结束后的队列大小 |
-
-结果可以直接转换为字典：
 
 ```python
 payload = result.to_dict()
 ```
 
-## 3. 持续比较会话
+## 9. 使用业务 ID
 
-当业务不是增长队列，但会持续比较相同参考图或重复访问相同文件时，使用
-`ComparisonSession`。它会缓存规范化图片，并复用指标线程池。
+```python
+with PhotoQueueIndex() as queue:
+    queue.add(
+        "photos/original.jpg",
+        item_id="database-photo-1001",
+    )
+
+    result = queue.check_and_add(
+        "incoming/candidate.jpg",
+        item_id="database-photo-1002",
+    )
+
+    if result.matched:
+        print(result.matched_entry.item_id)
+```
+
+`item_id` 在同一个队列中必须唯一。未传入时使用图片绝对路径。
+
+## 10. 持续传统比较会话
+
+不需要 SSCD 队列、但会持续比较相同参考图时，可以单独使用
+`ComparisonSession`：
 
 ```python
 from image_consistency import ComparisonSession
@@ -236,47 +499,9 @@ with ComparisonSession(
             candidate_path,
             result.decision.equivalent,
         )
-
-    print(session.cache_info())
 ```
 
-也可以直接传路径：
-
-```python
-result = session.compare(
-    "photos/reference.jpg",
-    "photos/candidate.webp",
-)
-```
-
-### 3.1 `ComparisonSession` 参数
-
-| 参数 | 默认值 | 说明 |
-|---|---:|---|
-| `canonicalization` | `None` | `CanonicalizationConfig` |
-| `feature_config` | `None` | `FeatureConfig` |
-| `threshold_profile` | `"balanced"` | 默认阈值配置 |
-| `probability_model` | `None` | 已加载的概率模型 |
-| `probability_threshold` | `None` | 覆盖模型中的判定阈值 |
-| `cache_max_bytes` | `256 MiB` | 解码后 RGB 图片缓存的估算字节上限；`0` 表示关闭 |
-| `cache_max_entries` | `32` | 缓存文件数上限；`0` 表示关闭 |
-| `metric_workers` | `3` | 独立指标组的线程数，必须大于 0 |
-
-缓存键包含绝对路径和文件大小、修改时间、创建时间签名。文件被重新保存后，
-旧缓存会自动失效。
-
-常用方法：
-
-```python
-session.prepare(path)
-session.compare(path_a, path_b)
-session.compare_prepared(canonical_a, canonical_b)
-session.cache_info()
-session.clear_cache()
-session.close()
-```
-
-## 4. 单次比较
+## 11. 单次传统比较
 
 ```python
 from image_consistency import compare_images
@@ -287,66 +512,29 @@ result = compare_images(
     "photos/candidate.jpg",
     threshold_profile="photographic",
     diff_output="local-output/diff.png",
-    diff_pixel_tolerance=8,
 )
 
 print(result.decision.equivalent)
-print(result.decision.path)
 print(result.features["ssim_gray"])
 print(result.features["mae"])
-print(result.to_dict())
 ```
 
-### 4.1 `compare_images` 参数
+可选判定配置：
 
-```python
-compare_images(
-    image_a,
-    image_b,
-    *,
-    canonicalization=None,
-    feature_config=None,
-    threshold_profile="balanced",
-    probability_model=None,
-    probability_threshold=None,
-    diff_output=None,
-    diff_pixel_tolerance=8,
-)
-```
-
-| 参数 | 说明 |
+| 配置 | 用途 |
 |---|---|
-| `image_a` / `image_b` | 图片路径，支持 `str` 或 `pathlib.Path` |
-| `canonicalization` | 规范化解码配置 |
-| `feature_config` | 尺寸策略、分析分辨率和像素阈值配置 |
-| `threshold_profile` | 无概率模型时使用的最终判定配置 |
-| `probability_model` | 使用业务模型输出一致概率 |
-| `probability_threshold` | 覆盖模型判定阈值，只能与模型一起使用 |
-| `diff_output` | 可选差异图输出路径 |
-| `diff_pixel_tolerance` | 差异图忽略的通道误差，范围 `0..255` |
+| `exact` | 规范化像素必须完全一致 |
+| `strict` | UI、文档、文字和局部改动敏感 |
+| `balanced` | 常规跨格式重编码 |
+| `photographic` | JPEG/WebP 有损压缩和不同分辨率照片 |
 
-使用概率模型时，模型已经固定 `canonicalization` 和 `feature_config`，调用
-时不要再次传入这两项。
-
-## 5. 判定配置
-
-| 配置 | 建议用途 | 特点 |
-|---|---|---|
-| `exact` | PNG/BMP/无损 WebP 等无损跨格式查重 | 规范化像素必须完全一致 |
-| `strict` | UI 截图、文档渲染、文字和局部改动敏感场景 | 最严格的感知比较 |
-| `balanced` | 常规跨格式重编码 | 对轻度编码差异容忍，仍关注局部修改 |
-| `photographic` | 照片、JPEG/WebP 压缩和不同分辨率版本 | 对有损压缩最宽容 |
-
-`photographic` 判断的是“是否来自同一视觉内容”。如果增加红勾、水印或
-少量文字也必须视为不同，优先使用 `balanced` 或 `strict`。
-
-## 6. 规范化配置
+## 12. 图片规范化参数
 
 ```python
 from image_consistency import CanonicalizationConfig
 
 
-canonicalization = CanonicalizationConfig(
+config = CanonicalizationConfig(
     background_rgb=(255, 255, 255),
     max_pixels=40_000_000,
     frame_policy="reject",
@@ -357,19 +545,19 @@ canonicalization = CanonicalizationConfig(
 
 | 参数 | 默认值 | 说明 |
 |---|---:|---|
-| `background_rgb` | `(255, 255, 255)` | 透明图片合成背景 |
-| `max_pixels` | `40_000_000` | 单张图片最大规范化像素数 |
-| `frame_policy` | `"reject"` | 动画/多页图片策略：`reject`、`first`、`index` |
-| `frame_index` | `0` | `frame_policy="index"` 时选择的 0 基帧号 |
-| `invalid_icc_policy` | `"fallback"` | 无效 ICC 策略：`fallback` 或 `reject` |
+| `background_rgb` | `(255,255,255)` | 透明图片合成背景 |
+| `max_pixels` | `40_000_000` | 单张图片最大像素数 |
+| `frame_policy` | `"reject"` | `reject`、`first` 或 `index` |
+| `frame_index` | `0` | 选择的 0 基帧号 |
+| `invalid_icc_policy` | `"fallback"` | 无效 ICC 使用回退或拒绝 |
 
-## 7. 特征配置
+## 13. 传统特征参数
 
 ```python
 from image_consistency import FeatureConfig
 
 
-feature_config = FeatureConfig(
+config = FeatureConfig(
     size_policy="resize-second-to-first",
     analysis_max_dimension=512,
     perceptual_delta_e_threshold=2.3,
@@ -377,175 +565,81 @@ feature_config = FeatureConfig(
 )
 ```
 
-| 参数 | 默认值 | 说明 |
-|---|---:|---|
-| `size_policy` | `"strict"` | `strict` 或 `resize-second-to-first` |
-| `analysis_max_dimension` | `512` | SSIM、DeltaE、边缘和变化区域分析图最长边 |
-| `perceptual_delta_e_threshold` | `2.3` | 变化区域的 CIEDE2000 阈值 |
-| `pixel_tolerances` | `(1,2,4,8,12)` | 全分辨率像素差比例统计阈值 |
+这些参数只影响：
 
-`PhotoQueueIndex` 未显式传入 `FeatureConfig` 时，会覆盖单次比较的默认尺寸
-策略，自动使用 `resize-second-to-first`。
+- `compare_images()`；
+- `ComparisonSession`；
+- `PhotoQueueIndex(verify_with_metrics=True)`。
 
-## 8. 概率模型
+它们不影响 SSCD 描述符生成和余弦相似度。
 
-概率训练需要安装：
-
-```powershell
-.\.venv\Scripts\python.exe -m pip install -e ".[train]"
-```
-
-训练清单使用 UTF-8 CSV：
-
-```csv
-image_a,image_b,label,split,group_id
-images/a.png,images/a-q75.jpg,1,train,photo-a
-images/b.png,images/c.png,0,train,pair-b-c
-```
-
-字段：
-
-- 必填：`image_a,image_b,label`
-- 可选：`split,group_id`
-- `label` 接受 `1/0`、`same/different`、`一致/不一致`
-- `split` 接受 `train/calibration/test`
-- 图片路径相对于 CSV 文件所在目录
-- 至少 30 对图片，每类至少 10 对；实际业务建议每类数百对以上
-
-训练：
-
-```python
-from image_consistency import (
-    FeatureConfig,
-    train_probability_model,
-)
-
-
-model, report = train_probability_model(
-    "training/pairs.csv",
-    "models/photo-similarity-v1.json",
-    report_output="models/photo-similarity-v1-report.json",
-    feature_config=FeatureConfig(
-        size_policy="resize-second-to-first",
-    ),
-    calibration_method="sigmoid",
-    target_false_positive_rate=0.01,
-    seed=42,
-)
-
-print(report["decision_threshold"])
-print(report["test_metrics"])
-```
-
-加载并比较：
-
-```python
-from image_consistency import (
-    ComparisonSession,
-    load_probability_model,
-)
-
-
-model = load_probability_model(
-    "models/photo-similarity-v1.json"
-)
-
-with ComparisonSession(
-    probability_model=model,
-) as session:
-    result = session.compare(
-        "photos/source.jpg",
-        "photos/candidate.webp",
-    )
-
-    print(result.decision.probability)
-    print(result.decision.equivalent)
-```
-
-用于增量队列：
-
-```python
-from image_consistency import (
-    ComparisonSession,
-    PhotoQueueIndex,
-    load_probability_model,
-)
-
-
-model = load_probability_model("models/photo-similarity-v1.json")
-
-with ComparisonSession(probability_model=model) as session:
-    with PhotoQueueIndex(session=session) as queue:
-        result = queue.check_and_add("incoming/photo.jpg")
-```
-
-概率模型使用可检查的 JSON，不加载 pickle/joblib。
-
-## 9. 算法流程
-
-增量队列使用两阶段算法：
+## 14. 算法流程
 
 ```text
 新照片
+  │
   ├─ EXIF / ICC / Alpha / RGB 规范化
-  ├─ 规范化像素 SHA-256 精确查重
-  ├─ 256 位 pHash + 256 位 dHash
-  ├─ 向量化 Hamming 距离扫描历史指纹
-  └─ 仅对候选执行完整指标确认
-       ├─ 全分辨率像素 MAE / RMSE / 分位数
-       ├─ 灰度与彩色 SSIM
-       ├─ CIEDE2000 DeltaE
-       ├─ Sobel 边缘差异
-       ├─ 连通变化区域
-       └─ 低频 SSIM / NCC / 分块误差
+  │
+  ├─ 规范化像素 SHA-256
+  │    └─ 完全一致：直接返回匹配
+  │
+  ├─ 直接缩放为 320×320
+  ├─ ImageNet mean/std 归一化
+  ├─ SSCD ResNet-50 TorchScript 推理
+  ├─ 获得 512 维 L2 归一化描述符
+  ├─ 与历史描述符矩阵做余弦相似度扫描
+  │
+  ├─ similarity >= threshold
+  │    ├─ 默认：返回最高相似记录
+  │    └─ 可选：再执行传统指标确认
+  │
+  └─ 无匹配：描述符与照片元数据加入队列
 ```
 
-历史照片通常只保存路径、规范化哈希、尺寸和 512 位组合指纹。只有召回
-候选时才重新取得已有图片并执行完整确认。
+## 15. 性能和存储
 
-## 10. 性能参考
+每张 SSCD 描述符使用 512 个 `float32`：
 
-在 AMD Ryzen 7 6800H、Python 3.12.10 上，用 30 张实际照片按到达顺序
-增长队列：
+```text
+512 × 4 bytes = 2048 bytes
+```
 
-- 单张中位耗时约 `110.9 ms`
-- P95 约 `161.9 ms`
-- 29 张无匹配入队，1 张命中相似图
-- 全量逐对需要 433 次完整比较
-- 指纹索引实际执行 1 次完整比较
+不含 Python 和索引元数据时：
 
-性能取决于：
+- 10,000 张约 19.5 MiB；
+- 100,000 张约 195 MiB；
+- 1,000,000 张约 1.91 GiB。
 
-- 新图尺寸和编码格式；
-- 磁盘或对象存储读取速度；
-- 历史指纹数量；
-- 候选召回数量；
-- 判定配置；
-- CPU、内存和并发负载。
+CPU 单张推理明显慢于传统轻量哈希；SSCD 的收益主要是更强的裁剪、
+覆盖和二次加工召回能力。大量历史照片初始化时建议：
 
-## 11. 注意事项
+- 使用 `add_many()`；
+- GPU 上增大 `batch_size`；
+- 长期保存已经计算好的描述符；
+- 百万级索引可在业务层接入 FAISS 等向量索引。
 
-- 索引记录引用原图片路径；候选确认时原文件应仍然可读取。
-- `PhotoQueueIndex` 当前是单进程内存索引，跨进程共享应由业务层负责。
-- SVG、PDF、相机 RAW 应先按固定画布和颜色流程光栅化。
-- 默认比较 8 位 sRGB 视觉内容，不适合科学成像原始 16/32 位数值一致性。
-- 涉及身份核验、财务、医疗或取证时，应使用真实业务数据校准概率模型。
-- 多线程同时修改同一个 `PhotoQueueIndex` 前，应在业务层串行化入队操作。
-
-## 12. 公共导入 API
+## 16. 公共导入 API
 
 ```python
 from image_consistency import (
     CanonicalizationConfig,
     ComparisonResult,
     ComparisonSession,
+    DescriptorEncoder,
     FeatureConfig,
     PhotoQueueIndex,
     ProbabilityModel,
     QueueCheckResult,
     QueueEntry,
+    SSCDEncoder,
     compare_images,
     load_probability_model,
     train_probability_model,
 )
 ```
+
+## 17. 许可证与模型来源
+
+SSCD 原项目使用 MIT License。本项目不会把约 98 MB 的 TorchScript 模型
+提交到 Git 仓库；默认在第一次推理时从官方地址下载，并使用固定
+SHA-256 校验。

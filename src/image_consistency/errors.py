@@ -21,3 +21,10 @@ class SizeMismatchError(ImageConsistencyError):
 class ModelValidationError(ImageConsistencyError):
     """Raised when a probability model or training dataset is invalid."""
 
+
+class SSCDDependencyError(ImageConsistencyError):
+    """Raised when the optional PyTorch runtime is unavailable."""
+
+
+class SSCDModelError(ImageConsistencyError):
+    """Raised when the SSCD model cannot be downloaded, verified or loaded."""
